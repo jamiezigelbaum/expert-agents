@@ -25,6 +25,8 @@ describe("page units", () => {
   test("a page with almost no text layer needs OCR", () => {
     expect(pageNeedsOcr("  12  ")).toBe(true);
     expect(pageNeedsOcr("x".repeat(200))).toBe(false);
+    // Text from a font with no Unicode map arrives as control characters.
+    expect(pageNeedsOcr("Readable words. ".repeat(10) + "\u0000\f\u0000\u0012".repeat(10))).toBe(true);
   });
 
   test("unit names round-trip and refuse nonsense", () => {

@@ -80,8 +80,16 @@ export function splitPdfText(text: string): string[] {
   return pages;
 }
 
+/**
+ * A page needs OCR when its text layer is too short, or when it is partly
+ * unreadable: a font with no Unicode map comes out of pdftotext as control
+ * characters, which real text never contains.
+ */
 export function pageNeedsOcr(text: string): boolean {
-  return text.trim().length < OCR_MIN_CHARS;
+  const trimmed = text.trim();
+  if (trimmed.length < OCR_MIN_CHARS) return true;
+  const control = trimmed.match(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g)?.length ?? 0;
+  return control / trimmed.length > 0.02;
 }
 
 const HEADING = /^(#{1,3}\s+\S.*|CHAPTER\s+[\dIVXLC]+.*|Chapter\s+[\dIVXLC]+.*|PART\s+[\dIVXLC]+.*)$/;

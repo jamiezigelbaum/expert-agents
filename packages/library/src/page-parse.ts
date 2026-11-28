@@ -110,6 +110,25 @@ async function renderPage(pdf: string, page: number, dir: string): Promise<Uint8
 }
 
 /** Pages holding an embedded image that is not a whole-page scan (judged per page). */
+/**
+ * The text layer, one entry per PDF page. pdftotext separates pages with form
+ * feeds, but a page's own text can contain one too, which would shift every
+ * later page. When the split disagrees with the PDF's page count, each page is
+ * read on its own instead.
+ */
+async function pdfPageTexts(file: string): Promise<string[]> {
+  const { stdout } = await run('pdftotext', ['-enc', 'UTF-8', file, '-'], { maxBuffer: 512 * 1024 * 1024 });
+  const pages = splitPdfText(stdout);
+  const count = Number(/^Pages:\s+(\d+)/m.exec((await run('pdfinfo', [file])).stdout)?.[1]);
+  if (!count || pages.length === count) return pages;
+  const out: string[] = [];
+  for (let p = 1; p <= count; p++) {
+    const page = await run('pdftotext', ['-enc', 'UTF-8', '-f', String(p), '-l', String(p), file, '-'], { maxBuffer: 64 * 1024 * 1024 });
+    out.push(splitPdfText(page.stdout).join('\n'));
+  }
+  return out;
+}
+
 async function imageFigurePages(pdf: string, pageCount: number, scanPages: ReadonlySet<number>): Promise<number[]> {
   let list = '', info = '';
   try {
@@ -185,8 +204,7 @@ export async function parseObject(file: string, opts: ParseObjectOptions): Promi
     return { objectId, kind: 'sections', units, figures, emptyUnits: [], failures, unresolvedEscalations, undescribedFigurePages, ...(declared ? { declared } : {}) };
   }
 
-  const { stdout } = await run('pdftotext', ['-enc', 'UTF-8', file, '-'], { maxBuffer: 512 * 1024 * 1024 });
-  const pages = splitPdfText(stdout);
+  const pages = await pdfPageTexts(file);
   pages.forEach((text, i) => units.push({ unit: unitName('p', i + 1), sourcePage: i + 1, parser: pageNeedsOcr(text) ? 'none' : 'pdftotext', text: text.trim() }));
   const lanes = opts.lanes;
   const ocrPages = opts.ocr ? units.filter((u) => u.parser === 'none').map((u) => u.sourcePage!) : [];
