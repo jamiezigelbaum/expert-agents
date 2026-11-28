@@ -61,3 +61,18 @@ describe('worker client error boundary', () => {
     }
   });
 });
+
+describe('worker refusals the client has no message for', () => {
+  test('still name the worker code, so a refusal never reads as a bare HTTP status', async () => {
+    const transport = new DirectHttpDomainExpertTransport(async () => Response.json({ error: { code: 'some_new_refusal', message: privateText } }, { status: 404 }));
+    const error = await transport.requestJson('http://worker.test/v1/domain', {}).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ code: 'domain_expert_error' });
+    expect(String((error as Error).message)).toContain('some_new_refusal');
+    expect(JSON.stringify(error)).not.toContain(privateText);
+  });
+
+  test('workspace_path_not_found says what to do', async () => {
+    const transport = new DirectHttpDomainExpertTransport(async () => Response.json({ error: { code: 'workspace_path_not_found', message: privateText } }, { status: 404 }));
+    await expect(transport.requestJson('http://worker.test/v1/domain', {})).rejects.toMatchObject({ code: 'workspace_path_not_found' });
+  });
+});

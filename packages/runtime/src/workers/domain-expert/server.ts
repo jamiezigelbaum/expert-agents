@@ -4,6 +4,7 @@ import {
   domainExpertGoogleConfigFromEnv,
   domainExpertNotionConfigFromEnv,
   domainExpertRootsFromEnv,
+  PAGE_INGEST_SENT_FILE_MAX_BYTES,
 } from './index.ts';
 import { agentRoutingConfigFromEnv } from '../../core/agent-routing.ts';
 import {
@@ -40,6 +41,9 @@ function main(): void {
   Bun.serve({
     hostname,
     port,
+    // library_ingest `file` carries a whole attachment base64 in JSON (index.ts
+    // PAGE_INGEST_SENT_FILE_MAX_BYTES); Bun's 128 MiB default would refuse it before auth.
+    maxRequestBodySize: Math.ceil(PAGE_INGEST_SENT_FILE_MAX_BYTES * 4 / 3) + 1_000_000,
     fetch: withWorkerBearerAuth(worker.fetch, { authToken, clients }),
   });
 

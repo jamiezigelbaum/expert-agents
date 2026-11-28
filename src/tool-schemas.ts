@@ -74,7 +74,7 @@ export const researchToolSchemas: Record<DomainExpertTool, ToolParameterSchema> 
     domain_id: domainId,
     action: choice(['start', 'status', 'list'], 'start a job, status of one job, or list recent jobs.'),
     source_id: text('start: which page library receives the book, one of the route\'s source ids. Required when the route reads more than one library; there is no default.'),
-    workspace_relative_path: text('start: a file or folder in the worker workspace.'),
+    workspace_relative_path: text('start: a file relative to your own workspace, such as an attachment the owner sent (media/inbound/...); it is read and sent for you, up to 200 MB. A path not in your workspace is looked up in the worker workspace, where a folder also works.'),
     gcs_uri: text('start: a gs:// original inside this domain\'s library or acquisition directory.'),
     urls: strings('start: https URLs to fetch (1 to 50): web pages (main text kept, with the URL and retrieval date), direct PDF, text, audio or video links, YouTube videos (captions). Not Notion: use notion.'),
     notion: strings('start: Notion page or database URLs or ids, shared with the worker\'s Notion integration. One page becomes one book; a database adds each of its pages.'),

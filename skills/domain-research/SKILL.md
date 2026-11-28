@@ -74,8 +74,10 @@ asks for it. A refusal there is the policy working; do not work around it.
 
 Use `library_ingest` to add approved sources. A `start` names exactly one of:
 
-- `workspace_relative_path`: a workspace file or folder (PDF, EPUB, Markdown,
-  text, audio, video);
+- `workspace_relative_path`: a file in your own workspace, such as an
+  attachment the owner sent (it is staged under `media/inbound/`); it is read
+  and sent for you, one file per start, up to 200 MB. A folder works only in
+  the worker workspace (PDF, EPUB, Markdown, text, audio, video);
 - `gcs_uri`: a `gs://` original in the domain's library;
 - `urls`: https web pages (the main text is kept with its URL and retrieval
   date), direct PDF, text, audio or video links, and YouTube videos (captions);
@@ -83,8 +85,9 @@ Use `library_ingest` to add approved sources. A `start` names exactly one of:
   integration (a database adds each of its pages).
 
 Audio and video are transcribed locally; their sections cite timestamps
-(`00:12:30–00:18:45`) instead of pages. Run it as a dry run first (the
-default), then start it with the approval id. It runs in the background: the
+(`00:12:30–00:18:45`) instead of pages. A `start` is a dry run unless you
+pass `dry_run: false`: run the dry run, then start it with `dry_run: false` and
+the approval id. A dry run adds nothing, so never report one as an ingest. It runs in the background: the
 job fetches what it names, so check `status` and report what it lists — books
 ingested, sources that failed and why, failed pages, empty pages, unresolved
 readings and undescribed figures — never summarize a job as done before its

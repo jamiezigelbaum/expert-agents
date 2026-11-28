@@ -38,6 +38,17 @@ const WORKER_ERROR_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   page_library_not_configured: 'This domain has no page library.',
   page_ingest_writer_not_configured: 'The page library index writer is not configured on the worker.',
   page_ingest_no_original_store: 'The worker has no acquisition directory for this domain, so a workspace file cannot be stored for view_page.',
+  workspace_path_not_found: 'workspace_relative_path was found neither in your own workspace nor in the worker workspace. Check the path, or send the file as a gs:// original or URL.',
+  gcs_source_not_found: 'The gcs_uri object does not exist.',
+  gcs_source_not_allowed: 'gcs_uri must be an object in this domain\'s library or acquisition directory.',
+  page_ingest_no_sources: 'No PDF, EPUB, Markdown, text, audio or video file was found to ingest.',
+  page_ingest_unsupported_type: 'Only PDF, EPUB, Markdown, text, audio or video files can be ingested.',
+  page_ingest_too_large: 'The file is larger than the ingest limit.',
+  page_ingest_job_not_found: 'No such ingest job for this domain.',
+  page_ingest_engagement_held: 'Engagement-held sources cannot be ingested into the shared library.',
+  page_ingest_source_required: 'This route reads several page libraries; name the one to write with source_id.',
+  not_found: 'The worker does not serve this route: the plugin and worker versions have drifted. Redeploy both from the same commit.',
+  unauthorized: 'The worker refused the plugin\'s credential.',
 });
 
 export class DomainExpertClient {
@@ -136,9 +147,12 @@ export class DirectHttpDomainExpertTransport implements DomainExpertTransport {
 
     if (!response.ok) {
       const code = await safeWorkerErrorCode(response, this.timeoutMs);
+      // An unknown code still crosses: it is an identifier, not text, and without it
+      // every refusal read as a bare "HTTP 404" (an agent attachment ingest, 2026-11-28).
+      const known = code !== undefined && Object.hasOwn(WORKER_ERROR_MESSAGES, code);
       throw new OperationError(
-        code ?? (response.status === 403 ? 'domain_expert_policy_violation' : 'domain_expert_error'),
-        code ? WORKER_ERROR_MESSAGES[code]! : `Domain expert worker returned HTTP ${response.status}.`,
+        known ? code : (response.status === 403 ? 'domain_expert_policy_violation' : 'domain_expert_error'),
+        known ? WORKER_ERROR_MESSAGES[code]! : `Domain expert worker returned HTTP ${response.status}${code ? ` (${code})` : ''}.`,
         'Check the Expert Agents domain expert worker configuration and bounded diagnostic logs.',
       );
     }
@@ -194,7 +208,7 @@ async function safeWorkerErrorCode(response: Response, timeoutMs: number): Promi
     // Provider messages and remediation may contain source text, credentials,
     // or private paths even when their error code is recognized. Only fixed
     // local messages cross this boundary.
-    return typeof code === 'string' && Object.hasOwn(WORKER_ERROR_MESSAGES, code) ? code : undefined;
+    return typeof code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : undefined;
   } catch {
     return undefined;
   } finally {

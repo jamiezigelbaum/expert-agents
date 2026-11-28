@@ -5,6 +5,7 @@ import { readSecretInput } from '../packages/runtime/src/core/secret-input.ts';
 import { factoryParameters, invokeFactory, type FactoryPluginConfig, type FactoryToolContext } from './factory-tool.ts';
 import type { FactoryGatewaySelection, FactoryGitHubSelection } from '../packages/provisioning/src/factory-types.ts';
 import { researchToolSchemas } from './tool-schemas.ts';
+import { inlineAgentWorkspaceFile } from './agent-workspace-file.ts';
 import { realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
@@ -40,7 +41,7 @@ interface NativeToolResult {
 const definitions: Array<{ name: DomainExpertTool; description: string }> = [
   { name: 'domain_agent', description: 'Plan or inspect an independently managed domain expert.' },
   { name: 'domain_library', description: 'Search, read and view the pages of a domain page library: hybrid search, exact grep, whole pages or sections, page ranges and page images.' },
-  { name: 'library_ingest', description: 'Add sources to a domain page library (files, web pages, Notion, audio and video): page units, local OCR, local transcription and figure descriptions, then indexing. Runs in the background; check status by job id.' },
+  { name: 'library_ingest', description: 'Add sources to a domain page library (files, web pages, Notion, audio and video): page units, local OCR, local transcription and figure descriptions, then indexing. A file in your own workspace, such as an attachment the owner sent, is read and sent for you. start is a dry run unless dry_run is false. Runs in the background; check status by job id.' },
   { name: 'annas_archive_search', description: 'Search candidate book metadata without downloading.' },
   { name: 'annas_archive_import', description: 'Import an explicitly approved item through the configured bounded sink.' },
 ];
@@ -68,7 +69,8 @@ const plugin = {
             const client = new DomainExpertClient(boundDomainId
               ? { ...config, domainExpert: { ...config.domainExpert, defaultDomainId: boundDomainId } }
               : config);
-            const request = asParams(params);
+            const asked = asParams(params);
+            const request = definition.name === 'library_ingest' ? await inlineAgentWorkspaceFile(asked, context.workspaceDir) : asked;
             if (boundDomainId && request.domain_id !== undefined && request.domain_id !== boundDomainId) {
               throw new OperationError('domain_expert_domain_mismatch', 'This factory-created agent is bound to its own library domain.');
             }

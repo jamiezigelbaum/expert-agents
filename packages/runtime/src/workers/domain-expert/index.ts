@@ -525,7 +525,7 @@ export class DomainExpertService {
    * object keeps its own; a workspace file is stored in the domain's acquisition directory.
    */
   private async libraryIngest(params: Record<string, unknown>): Promise<unknown> {
-    const allowed = ['domain_id', 'action', 'source_id', 'workspace_relative_path', 'gcs_uri', 'urls', 'notion', 'title', 'creator', 'job_id', 'dry_run', 'approval_id'];
+    const allowed = ['domain_id', 'action', 'source_id', 'workspace_relative_path', 'gcs_uri', 'urls', 'notion', 'file', 'title', 'creator', 'job_id', 'dry_run', 'approval_id'];
     const extra = Object.keys(params).filter((key) => !allowed.includes(key));
     if (extra.length) throw new DomainExpertWorkerError(400, 'invalid_params', `library_ingest does not take: ${extra.join(', ')}.`);
     const action = params.action;
@@ -548,15 +548,18 @@ export class DomainExpertService {
     const target = this.pageIngestTarget(manifest.domain_id, params.source_id === undefined ? undefined : requireString(params.source_id, 'source_id'));
     const workspacePath = params.workspace_relative_path === undefined ? undefined : requireString(params.workspace_relative_path, 'workspace_relative_path');
     const gcsUri = params.gcs_uri === undefined ? undefined : requireString(params.gcs_uri, 'gcs_uri');
-    const given = ['workspace_relative_path', 'gcs_uri', 'urls', 'notion'].filter((key) => params[key] !== undefined);
-    if (given.length !== 1) throw new DomainExpertWorkerError(400, 'invalid_params', 'start takes exactly one of workspace_relative_path, gcs_uri, urls or notion.');
+    const given = ['workspace_relative_path', 'gcs_uri', 'urls', 'notion', 'file'].filter((key) => params[key] !== undefined);
+    if (given.length !== 1) throw new DomainExpertWorkerError(400, 'invalid_params', 'start takes exactly one of workspace_relative_path, gcs_uri, urls, notion or file.');
+    // A file the caller sends itself: an agent's own attachment, which lives in its gateway
+    // workspace, not in this worker's workspace roots.
+    const sent = params.file === undefined ? undefined : sentFile(params.file);
     const title = params.title === undefined ? undefined : requireString(params.title, 'title');
     const creator = params.creator === undefined ? undefined : requireString(params.creator, 'creator');
     const dryRun = params.dry_run === undefined ? true : params.dry_run === true;
     const acquisitions = this.acquisitionDirectory(manifest.domain_id);
 
     // Web pages and Notion pages are fetched by the job itself, so start answers at once.
-    if (!workspacePath && !gcsUri) {
+    if (!workspacePath && !gcsUri && !sent) {
       const refs = await this.pageIngestRefs(given[0]!, params[given[0]!]);
       if ((title || creator) && refs.length > 1) throw new DomainExpertWorkerError(400, 'invalid_params', 'title and creator name one source; ingest several without them.');
       const plan = {
@@ -583,7 +586,9 @@ export class DomainExpertService {
     type Candidate = { name: string; bytes: number; read: () => Promise<Uint8Array>; uri?: string };
     const candidates: Candidate[] = [];
     const skipped: Array<{ path: string; reason: string }> = [];
-    if (workspacePath) {
+    if (sent) {
+      candidates.push({ name: sent.name, bytes: sent.bytes.byteLength, read: async () => sent.bytes });
+    } else if (workspacePath) {
       const rootPath = await checkedRootPath(this.rootFor(manifest.workspace_root_id));
       const sourcePath = resolveInside(rootPath, workspacePath);
       if (await isEngagementHeldPath(sourcePath)) {
@@ -1365,35 +1370,49 @@ export function createDomainExpertWorker(options: DomainExpertWorkerOptions = {}
   const basePath = normalizeBasePath(options.basePath ?? '/v1');
   return {
     async fetch(request: Request): Promise<Response> {
+      let call: { tool?: string; action?: unknown; domain_id?: unknown } = {};
+      const respond = (response: Response, code?: string) => {
+        // One journal line per refusal: tool, action, domain, status and code only — never
+        // params, paths or messages. Before this the journal held nothing to diagnose from.
+        if (response.status >= 400) {
+          console.error('domain expert request refused', JSON.stringify({
+            tool: call.tool, action: typeof call.action === 'string' ? call.action : undefined,
+            domain_id: typeof call.domain_id === 'string' ? call.domain_id : undefined, status: response.status, code,
+          }));
+        }
+        return response;
+      };
       try {
         const url = new URL(request.url);
         if (request.method === 'GET' && url.pathname === `${basePath}/health`) {
           return json(await service.health());
         }
         if (request.method === 'POST' && url.pathname === `${basePath}/domain`) {
-          return json(await service.run(await parseDomainExpertRequest(request)));
+          const parsed = await parseDomainExpertRequest(request);
+          call = { tool: parsed.tool, action: parsed.params.action, domain_id: parsed.params.domain_id };
+          return json(await service.run(parsed));
         }
-        return json({ error: { code: 'not_found', message: 'Domain expert route not found.' }, policy: domainPolicy() }, 404);
+        return respond(json({ error: { code: 'not_found', message: 'Domain expert route not found.' }, policy: domainPolicy() }, 404), 'not_found');
       } catch (error) {
         if (error instanceof DomainExpertWorkerError) {
-          return json({
+          return respond(json({
             error: {
               code: error.code,
               message: error.message,
               ...(error.suggestion ? { suggestion: error.suggestion } : {}),
             },
             policy: domainPolicy(),
-          }, error.status);
+          }, error.status), error.code);
         }
         if (error instanceof OperationError) {
-          return json({
+          return respond(json({
             error: {
               code: error.code,
               message: error.message,
               ...(error.suggestion ? { suggestion: error.suggestion } : {}),
             },
             policy: domainPolicy(),
-          }, operationErrorStatus(error));
+          }, operationErrorStatus(error)), error.code);
         }
         logUnhandledWorkerError(error);
         return json({
@@ -1439,6 +1458,27 @@ const PAGE_INGEST_EXTENSIONS = new Set(['.pdf', '.epub', '.md', '.markdown', '.t
 // URLs one start may name.
 const PAGE_INGEST_MAX_REFS = 50;
 const PAGE_INGEST_MAX_BYTES = 300_000_000;
+// A sent file travels base64 inside the JSON request, which the server caps (server.ts).
+export const PAGE_INGEST_SENT_FILE_MAX_BYTES = 200_000_000;
+
+/** library_ingest `file`: { name, content_base64 } — one PDF, EPUB, text or media file. */
+function sentFile(value: unknown): { name: string; bytes: Uint8Array } {
+  const record = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  if (!record || Object.keys(record).some((key) => key !== 'name' && key !== 'content_base64')) {
+    throw new DomainExpertWorkerError(400, 'invalid_params', 'file takes name and content_base64.');
+  }
+  const name = basename(requireString(record.name, 'file.name'));
+  if (!name || name.startsWith('.')) throw new DomainExpertWorkerError(400, 'invalid_params', 'file.name must be a file name.');
+  if (!PAGE_INGEST_EXTENSIONS.has(extname(name).toLowerCase())) {
+    throw new DomainExpertWorkerError(400, 'page_ingest_unsupported_type', 'Only PDF, EPUB, Markdown, text, audio or video files can be ingested.');
+  }
+  const content = requireString(record.content_base64, 'file.content_base64');
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(content)) throw new DomainExpertWorkerError(400, 'invalid_params', 'file.content_base64 is not base64.');
+  const bytes = new Uint8Array(Buffer.from(content, 'base64'));
+  if (!bytes.byteLength) throw new DomainExpertWorkerError(400, 'page_ingest_no_sources', 'The sent file is empty.');
+  if (bytes.byteLength > PAGE_INGEST_SENT_FILE_MAX_BYTES) throw new DomainExpertWorkerError(413, 'page_ingest_too_large', 'The file is larger than the ingest limit.');
+  return { name, bytes };
+}
 // Health counts each page-library source's index rows; an index that does not answer in this long is unreachable.
 const PAGE_INDEX_HEALTH_TIMEOUT_MS = 3_000;
 // Health reports Voyage trouble while a degraded search is this recent.

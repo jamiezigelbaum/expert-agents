@@ -180,6 +180,27 @@ describe('library_ingest', () => {
     expect(listed.body.jobs.map((j: { job_id: string }) => j.job_id)).toEqual([second.job_id, job.job_id]);
   });
 
+  test('a file the caller sends (an agent attachment outside the worker workspace) is ingested like a workspace file', async () => {
+    const { writer } = recordingWriter();
+    const uploads: string[] = [];
+    const w = worker({ writer, uploads });
+    const file = { name: 'author---a-sent-letter.pdf', content_base64: Buffer.from(scanAndFigurePdf()).toString('base64') };
+    const dry = await call(w, 'library_ingest', { action: 'start', file });
+    expect(dry.body).toMatchObject({ status: 'dry_run', sources: [{ name: 'author---a-sent-letter.pdf' }] });
+    expect(uploads).toEqual([]);
+    const started = await call(w, 'library_ingest', { action: 'start', file, dry_run: false, approval_id: 'owner-1' });
+    expect(started.body.status).toBe('queued');
+    expect(uploads).toEqual([expect.stringMatching(/^imports\/history\/originals\/[0-9a-f]{64}\.pdf$/)]);
+    const job = await finished(w, started.body.job.job_id);
+    expect(job.state).toBe('done');
+    expect(job.sources[0]).toMatchObject({ title: 'a sent letter', creator: 'author', units: 2 });
+
+    for (const bad of [{ name: 'x.docx', content_base64: 'AA==' }, { name: 'x.pdf', content_base64: 'not base64!' }, { name: 'x.pdf' }]) {
+      expect((await call(w, 'library_ingest', { action: 'start', file: bad })).status).toBe(400);
+    }
+    expect((await call(w, 'library_ingest', { action: 'start', file, workspace_relative_path: 'inbox' })).body.error.code).toBe('invalid_params');
+  });
+
   test('refuses without an index writer, outside the library, and for a domain without a page library', async () => {
     const w = worker();
     const noWriter = await call(w, 'library_ingest', { action: 'start', workspace_relative_path: 'inbox', dry_run: false, approval_id: 'owner-1' });
