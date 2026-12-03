@@ -170,7 +170,8 @@ describe('upstream-derived string sanitization', () => {
     const { body } = await vehicle.run();
 
     expect(body.rag_ingest.error.code).toBe('google_api_error');
-    expect(body.rag_ingest.error.message.length).toBe(2_000);
+    // The client bounds the message at 2,000; the ingest job's failure record keeps 300 of it.
+    expect(body.rag_ingest.error.message.length).toBe(300);
     expect(body.rag_ingest.error.message).toContain('reflected=redacted');
     expect(JSON.stringify(body)).not.toContain(GOOGLE_ACCESS_TOKEN);
   });

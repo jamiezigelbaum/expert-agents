@@ -4,7 +4,7 @@ import { readdir, readFile } from "node:fs/promises";
 describe("acquisition skill", () => {
   test("every error code it names is one the worker produces", async () => {
     const skill = await readFile("skills/expert-annas-archive-acquisition/SKILL.md", "utf8");
-    const worker = await readFile("packages/runtime/src/workers/domain-expert/index.ts", "utf8");
+    const worker = (await Promise.all(["index.ts", "acquisition.ts"].map((file) => readFile(`packages/runtime/src/workers/domain-expert/${file}`, "utf8")))).join("\n");
     const named = [...new Set(skill.match(/`([a-z]+(?:_[a-z]+)+)`/g)?.map((code) => code.slice(1, -1)) ?? [])]
       .filter((name) => /^(annas|unsupported|rag|import|pdf|source|page)_/.test(name) && !/^(import_(failed|empty|requested|in_progress|outcome)|rag_ingest)$/.test(name));
     expect(named).toContain("page_ingest_format_unsupported");

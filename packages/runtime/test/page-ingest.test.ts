@@ -230,9 +230,11 @@ describe('library_ingest', () => {
       approval_id: 'owner-1', copyright_posture: 'owner_library', ingest: true, dry_run: false,
     });
     expect(r.body.error).toBeUndefined();
+    // Queued whole: the download runs in the ingest job, so the call returns at once.
+    expect(r.body).toMatchObject({ status: 'queued', download: { status: 'queued' } });
     expect(r.body.rag_ingest).toMatchObject({ status: 'page_ingest_queued', target: 'page_library' });
-    expect(uploads).toEqual([expect.stringMatching(/^imports\/history\/originals\/[0-9a-f]{64}\.pdf$/)]);
     const job = await finished(w, r.body.rag_ingest.job_id);
+    expect(uploads).toEqual([expect.stringMatching(/^imports\/history\/originals\/[0-9a-f]{64}\.pdf$/)]);
     expect(job.state).toBe('done');
     expect(job.sources[0]).toMatchObject({ title: 'Acquired Book', creator: 'B. Writer', units: 2 });
     expect(imports).toHaveLength(1);
@@ -243,6 +245,8 @@ describe('library_ingest', () => {
     const short = await call(strict, 'annas_archive_import', {
       annas_archive_id: 'book-three', title: 'Short Book', author: 'C. Writer', format: 'pdf', approval_id: 'owner-1', copyright_posture: 'owner_library', ingest: true, dry_run: false,
     });
-    expect(short.body.rag_ingest.error.code).toBe('annas_artifact_scale_implausible');
+    const shortJob = await finished(strict, short.body.rag_ingest.job_id);
+    expect(shortJob.sources[0]).toMatchObject({ state: 'failed', error_code: 'annas_artifact_scale_implausible' });
+    expect(shortJob.sources[0].error).toContain('still on disk');
   });
 });

@@ -757,6 +757,7 @@ export class DomainExpertService {
 
   /** Fetch one reference for an ingest job: the job's fetch step (page-ingest.ts). */
   private async materializeIngestRef(domainId: string, ref: IngestSourceRef, dir: string): Promise<MaterializedSource> {
+    if (ref.type === 'annas') return this.materializeAnnasRef(domainId, ref, dir);
     const manifest = this.manifest(domainId);
     const retrievedAt = new Date().toISOString();
     const write = async (bytes: Uint8Array, ext: string) => {
@@ -1201,6 +1202,39 @@ export class DomainExpertService {
       };
     }
 
+    // A page-library ingest is queued whole: the download runs in the ingest queue, one book
+    // at a time, so a list of books returns at once and a slow mirror never holds a tool call.
+    // Without an index writer or an original store the ingest cannot run, so the download
+    // happens here and the result names what blocks the ingest, as before.
+    if (toPageLibrary && this.annasQueueReady(manifest.domain_id, params)) return this.queueAnnasAcquisition(manifest, params, locator);
+    const { format, finalPath, bytes, download, scale } = await this.downloadAnnasBook(manifest, params, locator, plannedFormat, plannedPath);
+
+    const { ragIngest, registry } = toPageLibrary
+      ? await this.annasPageLibraryIngest(manifest, params, format, bytes, finalPath.targetPath, scale)
+      : params.ingest
+      ? annasNoPageLibrary(finalPath.targetPath)
+      : { ragIngest: { status: 'not_requested' }, registry: { status: 'skipped', reason: 'rag_ingest was not requested.' } };
+
+    return {
+      kind: 'annas_archive_import_result',
+      status: annasAcquisitionStatus('downloaded', String(ragIngest.status)),
+      domain_id: manifest.domain_id,
+      download,
+      // Content-free measured scale, so a failed import can be explained by its page count.
+      scale,
+      rag_ingest: ragIngest,
+      registry,
+      policy: domainPolicy(),
+    };
+  }
+
+  private async downloadAnnasBook(
+    manifest: ReturnType<typeof domainManifest>,
+    params: AnnasArchiveImportParams,
+    locator: string | undefined,
+    plannedFormat: NonNullable<AnnasArchiveImportParams['format']>,
+    plannedPath: Awaited<ReturnType<typeof annasDownloadPlan>>,
+  ) {
     const { response, url: finalDownloadUrl } = this.annas.fastDownload
       ? await this.openAnnasFastDownload(params)
       : await this.openAnnasTemplateDownload(params, locator, plannedFormat);
@@ -1237,22 +1271,78 @@ export class DomainExpertService {
       created_at: new Date().toISOString(),
     });
 
-    const { ragIngest, registry } = toPageLibrary
-      ? await this.annasPageLibraryIngest(manifest, params, format, bytes, finalPath.targetPath, scale)
-      : params.ingest
-      ? annasNoPageLibrary(finalPath.targetPath)
-      : { ragIngest: { status: 'not_requested' }, registry: { status: 'skipped', reason: 'rag_ingest was not requested.' } };
+    return { format, finalPath, bytes, download, scale };
+  }
 
+  private annasQueueReady(domainId: string, params: AnnasArchiveImportParams): boolean {
+    const target = this.pageIngestTarget(domainId, params.sourceId);
+    return this.pageIngestWriterConfigured(target.database) && Boolean(this.acquisitionDirectory(domainId));
+  }
+
+  private async queueAnnasAcquisition(manifest: ReturnType<typeof domainManifest>, params: AnnasArchiveImportParams, locator: string | undefined): Promise<unknown> {
+    const target = this.pageIngestTarget(manifest.domain_id, params.sourceId);
+    const id = annasFastDownloadMd5(params) ?? locator ?? 'book';
+    let job: { job_id: string };
+    try {
+      job = await this.pageIngest.enqueue(manifest.domain_id, target, [{
+        name: params.title ? `${safeObjectName(params.title)}` : id,
+        ref: { type: 'annas', ref: id, annas: { ...params } as unknown as Record<string, unknown> },
+        origin: `annas:${id}`,
+        ...(params.title ? { title: params.title } : {}), ...(params.author ? { creator: params.author } : {}),
+      }]);
+    } catch (error) {
+      if (error instanceof PageIngestError) throw new DomainExpertWorkerError(error.status, error.code, error.message);
+      throw error;
+    }
     return {
       kind: 'annas_archive_import_result',
-      status: annasAcquisitionStatus('downloaded', String(ragIngest.status)),
+      status: 'queued',
       domain_id: manifest.domain_id,
-      download,
-      // Content-free measured scale, so a failed import can be explained by its page count.
-      scale,
-      rag_ingest: ragIngest,
-      registry,
+      download: { status: 'queued' },
+      rag_ingest: {
+        status: 'page_ingest_queued', target: 'page_library', job_id: job.job_id,
+        next: 'Queued: the worker downloads and ingests one book at a time. Check library_ingest status with this job_id; the source reads fetching, parsing, parsed or failed.',
+      },
+      registry: { status: 'skipped', reason: 'Page-library sources are catalogued by the page library.' },
       policy: domainPolicy(),
+    };
+  }
+
+  /** The ingest job's fetch step for an Anna's Archive book: download (or reuse the copy on disk), check, store. */
+  private async materializeAnnasRef(domainId: string, ref: IngestSourceRef, dir: string): Promise<MaterializedSource> {
+    const manifest = this.manifest(domainId);
+    const params = ref.annas as unknown as AnnasArchiveImportParams;
+    const locator = params.annasArchiveId ?? params.url;
+    const plannedFormat: NonNullable<AnnasArchiveImportParams['format']> = params.format && params.format !== 'unknown'
+      ? params.format
+      : extensionFormat(params.url ?? `${locator ?? 'download'}.pdf`) as NonNullable<AnnasArchiveImportParams['format']>;
+    const plannedPath = await annasDownloadPlan(this.annasBooksRoot, { ...params, format: plannedFormat });
+    const duplicate = await existingAnnasAcquisition(this.annasBooksRoot, params, plannedPath.targetPath);
+    let bytes: Uint8Array, format: string, path: string, scale: AnnasArtifactScale;
+    if (duplicate) {
+      bytes = await readExistingAnnasBookFile(duplicate.targetPath, this.annasMaxDownloadBytes);
+      format = sniffBookFormat(bytes) ?? extensionFormat(duplicate.targetPath);
+      path = duplicate.targetPath;
+      scale = this.measureArtifactScale(format, bytes, params);
+    } else {
+      const got = await this.downloadAnnasBook(manifest, params, locator, plannedFormat, plannedPath);
+      ({ bytes, format, scale } = got);
+      path = got.finalPath.targetPath;
+    }
+    if (scale.below_min_pdf_pages && !scale.short_artifact_override) {
+      throw new PageIngestError('annas_artifact_scale_implausible', `Measured ${scale.pages} page(s) in the downloaded ${scale.format}, below the ${scale.min_pdf_pages}-page floor for a book-scale artifact. Nothing was ingested; the file is still on disk at ${path}. Re-run with allow_short_artifact: true only if a short work is wanted.`);
+    }
+    if (!PAGE_INGEST_EXTENSIONS.has(`.${format}`)) {
+      throw new PageIngestError('page_ingest_format_unsupported', `The page library reads PDF, EPUB, Markdown and text; this download is ${format}. It is still on disk at ${path}. Acquire a PDF or EPUB edition instead.`);
+    }
+    const ext = `.${format}`;
+    const file = join(dir, `${sha256(bytes).slice(0, 16)}${ext}`);
+    await writeFile(file, bytes, { mode: 0o600 });
+    return {
+      name: `${basename(path).replace(/\.[a-z0-9]{1,5}$/i, '')}${ext}`,
+      file, uri: await this.storeIngestOriginal(manifest, bytes, ext), origin: `annas:${ref.ref}`,
+      retrievedAt: new Date().toISOString(),
+      ...(params.title ? { title: params.title } : {}), ...(params.author ? { creator: params.author } : {}),
     };
   }
 
@@ -1265,10 +1355,11 @@ export class DomainExpertService {
     duplicate: { reason: string; targetPath: string },
     locator: string | undefined,
   ): Promise<unknown> {
-    const format: NonNullable<AnnasArchiveImportParams['format']> = params.format && params.format !== 'unknown'
-      ? params.format
-      : extensionFormat(duplicate.targetPath) as NonNullable<AnnasArchiveImportParams['format']>;
     const bytes = await readExistingAnnasBookFile(duplicate.targetPath, this.annasMaxDownloadBytes);
+    const format: NonNullable<AnnasArchiveImportParams['format']> = sniffBookFormat(bytes)
+      ?? (params.format && params.format !== 'unknown'
+        ? params.format
+        : extensionFormat(duplicate.targetPath) as NonNullable<AnnasArchiveImportParams['format']>);
     const digest = sha256(bytes);
     const download = {
       status: 'skipped_duplicate',

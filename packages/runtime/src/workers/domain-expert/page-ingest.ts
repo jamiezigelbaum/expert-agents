@@ -40,7 +40,12 @@ export type IngestJobState = 'queued' | 'parsing' | 'indexing' | 'embedding' | '
 const TERMINAL: readonly IngestJobState[] = ['done', 'done_with_failures', 'failed'];
 
 /** A source the job fetches itself before parsing it. */
-export interface IngestSourceRef { type: 'url' | 'notion'; ref: string }
+export interface IngestSourceRef {
+  type: 'url' | 'notion' | 'annas';
+  ref: string;
+  /** For an Anna's Archive book: the import request, downloaded by the job's fetch step. */
+  annas?: Record<string, unknown>;
+}
 
 /** A fetched reference: a local file to parse and where it came from. */
 export interface MaterializedSource {
@@ -96,6 +101,8 @@ export interface IngestSourceStatus {
   /** Audio and video: the recording's length in seconds and the transcript's segment count. */
   media?: { duration_seconds: number; segments: number };
   error?: string;
+  /** The failure's typed code, when it has one. */
+  error_code?: string;
 }
 
 export interface IngestJob {
@@ -320,6 +327,8 @@ export class PageIngestQueue {
         } catch (error) {
           status.state = 'failed';
           status.error = (error as Error).message.slice(0, 300);
+          const code = (error as { code?: unknown }).code;
+          if (typeof code === 'string') status.error_code = code;
         }
         await this.save(job);
       }

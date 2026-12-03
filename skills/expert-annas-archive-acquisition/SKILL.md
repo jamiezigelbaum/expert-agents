@@ -1,6 +1,6 @@
 ---
 name: expert-annas-archive-acquisition
-version: 0.7.1
+version: 0.8.0
 description: Search for candidate books, download owner-named titles immediately, present candidates for selection questions, save approved files through the configured sink, and ingest them into the domain's page library.
 tools:
   - annas_archive_search
@@ -44,12 +44,39 @@ as usual, since import still resolves the md5 through Anna's Archive fast
 download. Mention the fallback to the owner in one clause; do not retry the
 search hoping Anna's Archive comes back.
 
+## A list of books
+
+When the owner sends a list, the list is the approval for every title on it.
+Work through it yourself; never hand the owner back a list to send one at a time.
+
+1. For each title, search and pick the matching record (ingestible format first,
+   with `ingest_intent: true`). If a title has no clear match, set it aside and keep
+   going.
+2. Call `annas_archive_import` with `ingest: true` for each pick, **one call at a
+   time** (await each before the next; never `Promise.all`). On a domain with a
+   page library each call returns at once with `status: "queued"` and a `job_id`:
+   the worker downloads and ingests the books one after another, so a long list
+   never holds a tool call open and a slow mirror is not split between downloads.
+3. Reply once with what was queued, what was set aside and why, and that you will
+   report when the books are in.
+4. When you next act (the owner's next message, or a check you scheduled), read
+   `library_ingest` `status` for each `job_id`. A source reads `fetching`,
+   `parsing`, `parsed` or `failed`; a failed one names its `error_code` and error.
+   Report the finished list once: what landed, what failed and why.
+
+A failure on one book never stops the others. Retry a failed download
+(`annas_archive_download_timeout`, `annas_archive_error`) once; report a scale or
+format refusal instead of retrying.
+
 ## Ingest into the page library
 
-An import with `ingest: true` stores the original in the domain's library and
-queues a page-library ingest job. The result's `rag_ingest` reads
+An import with `ingest: true` queues a page-library ingest job that downloads the
+book, stores the original and ingests it. The result's `rag_ingest` reads
 `status: "page_ingest_queued"`, `target: "page_library"` and a `job_id`; the
-book is not in the library yet. Check `library_ingest` with `action: "status"`
+book is not downloaded or in the library yet. A scale or format refusal then shows
+on the job's source as `failed` with its `error_code`
+(`annas_artifact_scale_implausible`, `page_ingest_format_unsupported`); the file
+stays on disk. Check `library_ingest` with `action: "status"`
 and that `job_id` until the job is `done` or `done_with_failures`, then report
 what it lists: units and figures ingested, failed pages, empty pages,
 unresolved readings and undescribed figures. Never describe a queued or

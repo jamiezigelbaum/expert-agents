@@ -12,6 +12,20 @@ import { scanAndFigurePdf } from '../../library/test/pdf-fixture.ts';
  * behaviour (token, error contract, size cap, redaction) can be observed through
  * the blocked-ingest record that upload failure produces.
  */
+async function waitForJob(worker: { fetch(request: Request): Promise<Response> }, jobId: string): Promise<Record<string, any>> {
+  for (let i = 0; i < 400; i++) {
+    const response = await worker.fetch(new Request('http://worker.test/v1/domain', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tool: 'library_ingest', params: { domain_id: 'research', action: 'status', job_id: jobId } }),
+    }));
+    const job = ((await response.json()) as Record<string, any>).job;
+    if (['done', 'done_with_failures', 'failed'].includes(job?.state)) return job;
+    await Bun.sleep(10);
+  }
+  throw new Error('ingest job did not finish');
+}
+
 export function googleUploadVehicle(google: DomainExpertGoogleConfig) {
   const base = mkdtempSync(join(tmpdir(), 'google-vehicle-'));
   const booksRoot = join(base, 'books');
@@ -52,7 +66,16 @@ export function googleUploadVehicle(google: DomainExpertGoogleConfig) {
           approval_id: 'owner-1', copyright_posture: 'owner_library', ingest: true, dry_run: false,
         } }),
       }));
-      return { status: response.status, body: await response.json() as Record<string, any> };
+      const body = await response.json() as Record<string, any>;
+      // The upload happens in the queued ingest job; its failure is the source's typed error.
+      const jobId = body.rag_ingest?.job_id;
+      if (!jobId) return { status: response.status, body };
+      const job = await waitForJob(worker, jobId);
+      const source = job.sources?.[0] ?? {};
+      const rag_ingest = source.state === 'failed'
+        ? { status: 'blocked', target: 'page_library', job_id: jobId, error: { code: source.error_code, message: source.error } }
+        : { ...body.rag_ingest, job_state: job.state };
+      return { status: response.status, body: { ...body, rag_ingest, job } };
     },
   };
 }
