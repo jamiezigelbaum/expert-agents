@@ -30,7 +30,7 @@ bearer token from ${WORKER_TOKEN_ENV} or --token-file <path>, never an argument 
            [--query <q>] [--k <n>] [--book <id>] [--pattern <re>] [--max-hits <n>] [--slug <books/b/u>]
            [--from <unit>] [--to <unit>] [--session <id>] [--out <file.jpg>]   (view_page needs --out)
   library-ingest --domain <id> --action <start|status|list> [--gcs <gs://uri> | --path <workspace-relative>
-           | --from-domain <id> --books <book-id,book-id,...>]
+           | --from-domain <id> --books <book-id,book-id,...>] [--source-id <library>]
            [--title <t>] [--creator <c>] [--job <id>] [--approval-id <id>] [--apply]   (start is a dry run without --apply)
   search   --domain <id> --query "<q>" [--author <a>] [--title <t>] [--language <l>] [--top <n>] [--ingest-intent]
   acquire  --domain <id> --md5 <md5> --format <pdf|epub|mobi|azw3|djvu> --title <t> --author <a> [--year <y>]
@@ -185,11 +185,11 @@ export function parseExpertLibraryArguments(argv: string[]): ExpertLibraryComman
       return { command: "library", domainId: requireFlag(flags, "--domain"), params, ...optionalFlag(flags, "--out", "out"), ...workerOptions(flags) };
     }
     case "library-ingest": {
-      const flags = parseFlags(rest, { named: [...WORKER_FLAGS, "--domain", "--action", "--gcs", "--path", "--from-domain", "--books", "--title", "--creator", "--job", "--approval-id"], boolean: ["--apply"] });
+      const flags = parseFlags(rest, { named: [...WORKER_FLAGS, "--domain", "--action", "--gcs", "--path", "--from-domain", "--books", "--title", "--creator", "--source-id", "--job", "--approval-id"], boolean: ["--apply"] });
       const action = requireFlag(flags, "--action");
       if (!["start", "status", "list"].includes(action)) throw usage("Invalid library-ingest action.");
       const params: Record<string, unknown> = { action };
-      for (const [flag, key] of [["--gcs", "gcs_uri"], ["--path", "workspace_relative_path"], ["--from-domain", "from_domain"], ["--title", "title"], ["--creator", "creator"], ["--job", "job_id"], ["--approval-id", "approval_id"]] as const) {
+      for (const [flag, key] of [["--gcs", "gcs_uri"], ["--path", "workspace_relative_path"], ["--from-domain", "from_domain"], ["--title", "title"], ["--creator", "creator"], ["--source-id", "source_id"], ["--job", "job_id"], ["--approval-id", "approval_id"]] as const) {
         const value = flags.values.get(flag);
         if (value !== undefined) params[key] = requireNonEmpty(value, flag);
       }
