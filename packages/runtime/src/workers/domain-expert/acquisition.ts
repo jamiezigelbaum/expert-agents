@@ -17,6 +17,9 @@ import { sanitizeUpstreamText, UPSTREAM_ERROR_TEXT_MAX_CHARACTERS, ANNAS_REDACTE
 import { resolveWritePathInside, exists } from './workspace-seed.ts';
 
 export const ANNAS_ARCHIVE_DOWNLOAD_TIMEOUT_MS = 15_000;
+// Partner mirrors can trickle at ~100 KB/s, so a 15 MB PDF takes minutes. The body
+// timeout is an idle timer (no bytes for timeoutMs), bounded by this overall cap.
+const ANNAS_ARCHIVE_DOWNLOAD_MAX_MS = 10 * 60 * 1000;
 const ANNAS_ARCHIVE_REQUEST_TIMEOUT_MS = 15_000;
 const ANNAS_ARCHIVE_MAX_REDIRECTS = 5;
 const ANNAS_CANDIDATE_STRING_MAX_CHARACTERS = 1_000;
@@ -375,15 +378,21 @@ export async function readCappedAnnasDownloadBody(response: Response, url: strin
     throw annasDownloadSizeError(url, maxDownloadBytes);
   }
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  let idle = setTimeout(() => controller.abort(), timeoutMs);
+  const overall = setTimeout(() => controller.abort(), Math.max(timeoutMs, ANNAS_ARCHIVE_DOWNLOAD_MAX_MS));
+  const onProgress = () => {
+    clearTimeout(idle);
+    idle = setTimeout(() => controller.abort(), timeoutMs);
+  };
   try {
-    return await readCappedAnnasDownloadBodyWithSignal(response, url, controller.signal, maxDownloadBytes);
+    return await readCappedAnnasDownloadBodyWithSignal(response, url, controller.signal, maxDownloadBytes, onProgress);
   } finally {
-    clearTimeout(timeout);
+    clearTimeout(idle);
+    clearTimeout(overall);
   }
 }
 
-async function readCappedAnnasDownloadBodyWithSignal(response: Response, url: string, signal: AbortSignal, maxDownloadBytes: number): Promise<Uint8Array> {
+async function readCappedAnnasDownloadBodyWithSignal(response: Response, url: string, signal: AbortSignal, maxDownloadBytes: number, onProgress: () => void = () => {}): Promise<Uint8Array> {
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;
   if (!response.body) {
@@ -402,6 +411,7 @@ async function readCappedAnnasDownloadBodyWithSignal(response: Response, url: st
       if (done) break;
       if (!value) continue;
       const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      if (chunk.byteLength > 0) onProgress();
       totalBytes += chunk.byteLength;
       if (totalBytes > maxDownloadBytes) {
         await reader.cancel().catch(() => {});
