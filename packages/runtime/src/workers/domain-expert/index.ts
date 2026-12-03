@@ -1206,9 +1206,12 @@ export class DomainExpertService {
       : await this.openAnnasTemplateDownload(params, locator, plannedFormat);
     if (!response.ok) throw new DomainExpertWorkerError(response.status, 'annas_archive_error', 'Anna Archive download failed.');
     const bytes = await readCappedAnnasDownloadBody(response, finalDownloadUrl, this.annasDownloadTimeoutMs, this.annasMaxDownloadBytes);
-    const format: NonNullable<AnnasArchiveImportParams['format']> = params.format && params.format !== 'unknown'
-      ? params.format
-      : extensionFormat(finalDownloadUrl) as NonNullable<AnnasArchiveImportParams['format']>;
+    // The bytes decide: a caller's format hint is a guess, and a wrong one stored a PDF
+    // as .epub that the epub extractor then could not read.
+    const format: NonNullable<AnnasArchiveImportParams['format']> = sniffBookFormat(bytes)
+      ?? (params.format && params.format !== 'unknown'
+        ? params.format
+        : extensionFormat(finalDownloadUrl) as NonNullable<AnnasArchiveImportParams['format']>);
     const finalPath = format === plannedFormat ? plannedPath : await annasDownloadPlan(this.annasBooksRoot, { ...params, format });
     const digest = sha256(bytes);
     await writeAnnasBookFile(finalPath.root, finalPath.relativePath, bytes);
@@ -1509,4 +1512,12 @@ function disclosureError(code: DisclosureRefusalCode): DomainExpertWorkerError {
 
 function disclosureErrorFrom(refusal: DisclosureRefusal): DomainExpertWorkerError {
   return new DomainExpertWorkerError(refusal.status, refusal.code, refusal.message, refusal.remediation);
+}
+
+function sniffBookFormat(bytes: Uint8Array): 'pdf' | 'epub' | 'djvu' | undefined {
+  const ascii = (start: number, end: number) => String.fromCharCode(...bytes.subarray(start, end));
+  if (ascii(0, 5) === '%PDF-') return 'pdf';
+  if (ascii(0, 8) === 'AT&TFORM') return 'djvu';
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b && ascii(30, 58) === 'mimetypeapplication/epub+zip') return 'epub';
+  return undefined;
 }
