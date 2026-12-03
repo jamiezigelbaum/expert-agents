@@ -293,6 +293,17 @@ the same name). It runs the same parse code as the operator CLI
   - A fetched PDF is stored in the acquisition directory like a workspace file,
     so `view_page` can render it. Text is stored without its front matter, so a
     page fetched again unchanged is the same object and book.
+- **Copying from another domain.** `from_domain` with `books` (catalog book
+  ids or exact titles, 1 to 50) copies books from another domain's page
+  library on the same worker. Each book's original is read from where that
+  domain keeps it and stored again in this domain's acquisition directory, so
+  this library owns its copy and `view_page` renders it here; title, creator
+  and provenance come from the other catalog. The other domain's lane results
+  seed this job's cache (they are keyed by the original's content) and
+  embeddings are reused by text hash, so a copy reads no page twice. A book
+  assembled from several originals is listed in `skipped`
+  (`multi_part_book`). Copying again replaces the earlier copy. The source
+  domain may not serve under a disclosure policy.
 - **Where originals live.** A `gcs_uri` must be inside the domain's library,
   read-only roots or acquisition directory, and keeps its own URI. A workspace
   file is stored content-addressed in the domain's acquisition directory

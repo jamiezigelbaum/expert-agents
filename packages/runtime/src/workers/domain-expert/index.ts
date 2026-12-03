@@ -29,7 +29,7 @@ import {
   PageLibrary, PageLibraryError, pageSearchResult, parsePageLibraryParams, type PageSearchResult,
   type PageSearchScope,
 } from './page-library.ts';
-import { DatabasePageStore, TreePageStore, type PageStore } from './page-store.ts';
+import { DatabasePageStore, TreePageStore, type PageCatalogBook, type PageStore } from './page-store.ts';
 import {
   PageIngestError, PageIngestQueue, type IngestSourceInput, type IngestSourceRef, type MaterializedSource,
   type PageIndexWriter,
@@ -525,7 +525,7 @@ export class DomainExpertService {
    * object keeps its own; a workspace file is stored in the domain's acquisition directory.
    */
   private async libraryIngest(params: Record<string, unknown>): Promise<unknown> {
-    const allowed = ['domain_id', 'action', 'source_id', 'workspace_relative_path', 'gcs_uri', 'urls', 'notion', 'file', 'title', 'creator', 'job_id', 'dry_run', 'approval_id'];
+    const allowed = ['domain_id', 'action', 'source_id', 'workspace_relative_path', 'gcs_uri', 'urls', 'notion', 'file', 'from_domain', 'books', 'title', 'creator', 'job_id', 'dry_run', 'approval_id'];
     const extra = Object.keys(params).filter((key) => !allowed.includes(key));
     if (extra.length) throw new DomainExpertWorkerError(400, 'invalid_params', `library_ingest does not take: ${extra.join(', ')}.`);
     const action = params.action;
@@ -548,8 +548,10 @@ export class DomainExpertService {
     const target = this.pageIngestTarget(manifest.domain_id, params.source_id === undefined ? undefined : requireString(params.source_id, 'source_id'));
     const workspacePath = params.workspace_relative_path === undefined ? undefined : requireString(params.workspace_relative_path, 'workspace_relative_path');
     const gcsUri = params.gcs_uri === undefined ? undefined : requireString(params.gcs_uri, 'gcs_uri');
-    const given = ['workspace_relative_path', 'gcs_uri', 'urls', 'notion', 'file'].filter((key) => params[key] !== undefined);
-    if (given.length !== 1) throw new DomainExpertWorkerError(400, 'invalid_params', 'start takes exactly one of workspace_relative_path, gcs_uri, urls, notion or file.');
+    const fromDomain = params.from_domain === undefined ? undefined : requireString(params.from_domain, 'from_domain');
+    const given = ['workspace_relative_path', 'gcs_uri', 'urls', 'notion', 'file', 'from_domain'].filter((key) => params[key] !== undefined);
+    if (given.length !== 1) throw new DomainExpertWorkerError(400, 'invalid_params', 'start takes exactly one of workspace_relative_path, gcs_uri, urls, notion, file or from_domain.');
+    if ((params.books !== undefined) !== Boolean(fromDomain)) throw new DomainExpertWorkerError(400, 'invalid_params', 'from_domain and books go together: the domain to copy from and the books to copy.');
     // A file the caller sends itself: an agent's own attachment, which lives in its gateway
     // workspace, not in this worker's workspace roots.
     const sent = params.file === undefined ? undefined : sentFile(params.file);
@@ -559,7 +561,7 @@ export class DomainExpertService {
     const acquisitions = this.acquisitionDirectory(manifest.domain_id);
 
     // Web pages and Notion pages are fetched by the job itself, so start answers at once.
-    if (!workspacePath && !gcsUri && !sent) {
+    if (!workspacePath && !gcsUri && !sent && !fromDomain) {
       const refs = await this.pageIngestRefs(given[0]!, params[given[0]!]);
       if ((title || creator) && refs.length > 1) throw new DomainExpertWorkerError(400, 'invalid_params', 'title and creator name one source; ingest several without them.');
       const plan = {
@@ -583,10 +585,13 @@ export class DomainExpertService {
       }
     }
 
-    type Candidate = { name: string; bytes: number; read: () => Promise<Uint8Array>; uri?: string };
-    const candidates: Candidate[] = [];
+    const candidates: IngestCandidate[] = [];
     const skipped: Array<{ path: string; reason: string }> = [];
-    if (sent) {
+    if (fromDomain) {
+      const copy = await this.copyCandidates(manifest.domain_id, fromDomain, params.books, target);
+      candidates.push(...copy.candidates);
+      skipped.push(...copy.skipped);
+    } else if (sent) {
       candidates.push({ name: sent.name, bytes: sent.bytes.byteLength, read: async () => sent.bytes });
     } else if (workspacePath) {
       const rootPath = await checkedRootPath(this.rootFor(manifest.workspace_root_id));
@@ -618,10 +623,13 @@ export class DomainExpertService {
         return bytes;
       } });
     }
-    if (!candidates.length) throw new DomainExpertWorkerError(400, 'page_ingest_no_sources', 'No PDF, EPUB, Markdown, text, audio or video file was found to ingest.');
+    if (!candidates.length) throw new DomainExpertWorkerError(400, 'page_ingest_no_sources', fromDomain ? 'None of the named books has an original that can be copied.' : 'No PDF, EPUB, Markdown, text, audio or video file was found to ingest.');
     if ((title || creator) && candidates.length > 1) throw new DomainExpertWorkerError(400, 'invalid_params', 'title and creator name one source; ingest a folder without them.');
     const plan = {
-      sources: candidates.map((c) => ({ name: c.name, ...(c.bytes ? { bytes: c.bytes } : {}), ...(c.uri ? { gcs_uri: c.uri } : {}) })),
+      sources: candidates.map((c) => ({
+        name: c.name, ...(c.bytes ? { bytes: c.bytes } : {}), ...(c.uri ? { gcs_uri: c.uri } : {}),
+        ...(c.fromBook ? { from_book: c.fromBook, title: title ?? c.title, creator: creator ?? c.creator } : {}),
+      })),
       skipped,
       lanes: this.pageIngest.lanes(),
       ...(this.agentRouting[manifest.domain_id]!.pageLibrary!.also ? { source_id: target.sourceId } : {}),
@@ -631,7 +639,7 @@ export class DomainExpertService {
     requireApprovalId(typeof params.approval_id === 'string' ? params.approval_id : undefined, 'library_ingest start');
     if (!this.pageIngestWriterConfigured(target.database)) throw new DomainExpertWorkerError(503, 'page_ingest_writer_not_configured', 'The page index writer is not configured.');
     const job = await this.enqueuePageIngest(manifest, candidates.map((c) => ({
-      name: c.name, read: c.read, ...(c.uri ? { uri: c.uri } : {}), ...(title ? { title } : {}), ...(creator ? { creator } : {}),
+      ...c, ...(title ? { title } : {}), ...(creator ? { creator } : {}),
     })), target);
     return result({ status: 'queued', job, lanes: plan.lanes, skipped });
   }
@@ -664,7 +672,7 @@ export class DomainExpertService {
    */
   private async enqueuePageIngest(
     manifest: ReturnType<typeof domainManifest>,
-    sources: Array<{ name: string; read: () => Promise<Uint8Array>; uri?: string; title?: string; creator?: string }>,
+    sources: IngestCandidate[],
     target: { root?: string; sourceId: string; database?: string },
   ): Promise<unknown> {
     const route = this.agentRouting[manifest.domain_id]!;
@@ -684,7 +692,11 @@ export class DomainExpertService {
       const file = join(scratch, `${i}-${hex.slice(0, 16)}${ext}`);
       await writeFile(file, bytes, { mode: 0o600 });
       const uri = c.uri ?? await this.storeIngestOriginal(manifest, bytes, ext);
-      inputs.push({ name: c.name, uri, file, ...(c.title ? { title: c.title } : {}), ...(c.creator ? { creator: c.creator } : {}) });
+      inputs.push({
+        name: c.name, uri, file, ...(c.title ? { title: c.title } : {}), ...(c.creator !== undefined ? { creator: c.creator } : {}),
+        ...(c.origin ? { origin: c.origin } : {}), ...(c.sourceUrl ? { sourceUrl: c.sourceUrl } : {}), ...(c.retrievedAt ? { retrievedAt: c.retrievedAt } : {}),
+        ...(c.laneCacheFrom ? { laneCacheFrom: c.laneCacheFrom } : {}),
+      });
     }
     try {
       return await this.pageIngest.enqueue(manifest.domain_id, target, inputs);
@@ -692,6 +704,69 @@ export class DomainExpertService {
       if (error instanceof PageIngestError) throw new DomainExpertWorkerError(error.status, error.code, error.message);
       throw error;
     }
+  }
+
+  /**
+   * library_ingest from_domain: books of another domain's page library to copy into this one.
+   * Each book's original is read from where the other domain keeps it and stored again in this
+   * domain's acquisition directory, so this library owns its copy and view_page renders it here.
+   * The other domain's lane results are reused, so pages it already read are not read again;
+   * embeddings are reused by text hash. Books are named by catalog id or exact title.
+   */
+  private async copyCandidates(
+    domainId: string, fromDomain: string, books: unknown, target: { sourceId: string; database?: string },
+  ): Promise<{ candidates: IngestCandidate[]; skipped: Array<{ path: string; reason: string }> }> {
+    if (!Array.isArray(books) || books.length < 1 || books.length > PAGE_INGEST_MAX_REFS || !books.every((b) => typeof b === 'string' && b.trim())) {
+      throw new DomainExpertWorkerError(400, 'invalid_params', `books must be a list of 1 to ${PAGE_INGEST_MAX_REFS} book ids or titles.`);
+    }
+    const from = this.manifest(fromDomain);
+    requireConfiguredAgent(from, 'library_ingest');
+    if (from.domain_id === domainId) throw new DomainExpertWorkerError(400, 'copy_same_domain', 'from_domain is this domain; a book is copied from another domain.');
+    const route = this.agentRouting[from.domain_id]!;
+    if (!route.pageLibrary) throw new DomainExpertWorkerError(404, 'page_library_not_configured', 'from_domain has no page library.');
+    if (route.disclosure) throw new DomainExpertWorkerError(403, 'copy_source_not_disclosable', 'from_domain serves under a disclosure policy; copy from the owner deployment.');
+    const config = route.pageLibrary;
+    const members = pageLibraryMembers(config);
+    if (members.some((m) => m.sourceId === target.sourceId && m.database === target.database)) {
+      throw new DomainExpertWorkerError(400, 'copy_same_library', 'from_domain reads the library this domain writes; its books are already here.');
+    }
+    const shelf: PageCatalogBook[] = [];
+    for (const [i, m] of members.entries()) shelf.push(...await this.pageStoreFor({ ...(i === 0 && config.root ? { root: config.root } : {}), ...m }).catalog());
+    const wanted = [...new Set((books as string[]).map((b) => b.trim()))];
+    const missing: string[] = [];
+    const chosen = new Map<string, PageCatalogBook>();
+    for (const name of wanted) {
+      const byId = shelf.filter((b) => b.book === name);
+      const matches = byId.length ? byId : shelf.filter((b) => b.title.trim().toLowerCase() === name.toLowerCase());
+      if (!matches.length) { missing.push(name); continue; }
+      if (new Set(matches.map((b) => b.book)).size > 1) {
+        throw new DomainExpertWorkerError(400, 'copy_book_ambiguous', `More than one book in from_domain is titled "${name}"; name it by book id: ${matches.map((b) => b.book).join(', ')}.`);
+      }
+      chosen.set(matches[0]!.book, matches[0]!);
+    }
+    if (missing.length) throw new DomainExpertWorkerError(404, 'copy_book_not_found', `Not in from_domain's catalog (by book id or exact title): ${missing.join('; ')}.`);
+    const candidates: IngestCandidate[] = [];
+    const skipped: Array<{ path: string; reason: string }> = [];
+    for (const entry of chosen.values()) {
+      const sources = entry.sources ?? [];
+      // A book assembled from several originals (a split PDF) would come back as several books.
+      if (sources.length !== 1) { skipped.push({ path: `books/${entry.book}`, reason: sources.length ? 'multi_part_book' : 'no_original' }); continue; }
+      const m = /^gs:\/\/([^/]+)\/(.+)$/.exec(sources[0]!);
+      if (!m || m[2]!.split('/').some((segment) => segment === '.' || segment === '..')) { skipped.push({ path: `books/${entry.book}`, reason: 'no_original' }); continue; }
+      const hex = /^sha256:([0-9a-f]{64})$/.exec(entry.objects?.[0] ?? '')?.[1];
+      candidates.push({
+        name: basename(m[2]!), bytes: 0, fromBook: entry.book, title: entry.title, creator: entry.creator,
+        ...(entry.origin ? { origin: entry.origin } : {}), ...(entry.source_url ? { sourceUrl: entry.source_url } : {}),
+        ...(entry.retrieved_at ? { retrievedAt: entry.retrieved_at } : {}),
+        ...(hex ? { laneCacheFrom: { domainId: from.domain_id, objectHex: hex } } : {}),
+        read: async () => {
+          const bytes = await this.objects.downloadLibraryObject(m[1]!, m[2]!, PAGE_INGEST_MAX_BYTES, 120_000);
+          if (!bytes) throw new DomainExpertWorkerError(404, 'copy_original_not_found', `The original of ${entry.title} is missing from from_domain's storage.`);
+          return bytes;
+        },
+      });
+    }
+    return { candidates, skipped };
   }
 
   /** Store an original in the domain's acquisition directory, content-addressed, where view_page can render it. */
@@ -1611,4 +1686,21 @@ function sniffBookFormat(bytes: Uint8Array): 'pdf' | 'epub' | 'djvu' | undefined
   if (ascii(0, 8) === 'AT&TFORM') return 'djvu';
   if (bytes[0] === 0x50 && bytes[1] === 0x4b && ascii(30, 58) === 'mimetypeapplication/epub+zip') return 'epub';
   return undefined;
+}
+
+/** One original a library_ingest start stores and queues; a copy carries its book's catalog metadata. */
+interface IngestCandidate {
+  name: string;
+  bytes?: number;
+  read: () => Promise<Uint8Array>;
+  /** Kept as the original's address; absent, the bytes are stored in the domain's acquisition directory. */
+  uri?: string;
+  title?: string;
+  creator?: string;
+  origin?: string;
+  sourceUrl?: string;
+  retrievedAt?: string;
+  /** from_domain: the book copied, and whose lane cache the parse may reuse. */
+  fromBook?: string;
+  laneCacheFrom?: { domainId: string; objectHex: string };
 }

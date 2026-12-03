@@ -29,7 +29,8 @@ bearer token from ${WORKER_TOKEN_ENV} or --token-file <path>, never an argument 
   library  --domain <id> --action <catalog|search|grep|read|read_range|view_page>
            [--query <q>] [--k <n>] [--book <id>] [--pattern <re>] [--max-hits <n>] [--slug <books/b/u>]
            [--from <unit>] [--to <unit>] [--session <id>] [--out <file.jpg>]   (view_page needs --out)
-  library-ingest --domain <id> --action <start|status|list> [--gcs <gs://uri> | --path <workspace-relative>]
+  library-ingest --domain <id> --action <start|status|list> [--gcs <gs://uri> | --path <workspace-relative>
+           | --from-domain <id> --books <book-id,book-id,...>]
            [--title <t>] [--creator <c>] [--job <id>] [--approval-id <id>] [--apply]   (start is a dry run without --apply)
   search   --domain <id> --query "<q>" [--author <a>] [--title <t>] [--language <l>] [--top <n>] [--ingest-intent]
   acquire  --domain <id> --md5 <md5> --format <pdf|epub|mobi|azw3|djvu> --title <t> --author <a> [--year <y>]
@@ -184,16 +185,19 @@ export function parseExpertLibraryArguments(argv: string[]): ExpertLibraryComman
       return { command: "library", domainId: requireFlag(flags, "--domain"), params, ...optionalFlag(flags, "--out", "out"), ...workerOptions(flags) };
     }
     case "library-ingest": {
-      const flags = parseFlags(rest, { named: [...WORKER_FLAGS, "--domain", "--action", "--gcs", "--path", "--title", "--creator", "--job", "--approval-id"], boolean: ["--apply"] });
+      const flags = parseFlags(rest, { named: [...WORKER_FLAGS, "--domain", "--action", "--gcs", "--path", "--from-domain", "--books", "--title", "--creator", "--job", "--approval-id"], boolean: ["--apply"] });
       const action = requireFlag(flags, "--action");
       if (!["start", "status", "list"].includes(action)) throw usage("Invalid library-ingest action.");
       const params: Record<string, unknown> = { action };
-      for (const [flag, key] of [["--gcs", "gcs_uri"], ["--path", "workspace_relative_path"], ["--title", "title"], ["--creator", "creator"], ["--job", "job_id"], ["--approval-id", "approval_id"]] as const) {
+      for (const [flag, key] of [["--gcs", "gcs_uri"], ["--path", "workspace_relative_path"], ["--from-domain", "from_domain"], ["--title", "title"], ["--creator", "creator"], ["--job", "job_id"], ["--approval-id", "approval_id"]] as const) {
         const value = flags.values.get(flag);
         if (value !== undefined) params[key] = requireNonEmpty(value, flag);
       }
       if (action === "start") {
-        if (Boolean(params.gcs_uri) === Boolean(params.workspace_relative_path)) throw usage("start takes exactly one of --gcs or --path.");
+        const books = flags.values.get("--books");
+        if (books !== undefined) params.books = requireNonEmpty(books, "--books").split(",").map((b) => b.trim()).filter(Boolean);
+        if ([params.gcs_uri, params.workspace_relative_path, params.from_domain].filter(Boolean).length !== 1) throw usage("start takes exactly one of --gcs, --path or --from-domain.");
+        if (Boolean(params.from_domain) !== Boolean(params.books)) throw usage("--from-domain and --books go together.");
         params.dry_run = !flags.booleans.has("--apply");
         if (!params.dry_run && !params.approval_id) throw usage("A live start (--apply) needs --approval-id.");
       }

@@ -82,7 +82,11 @@ Use `library_ingest` to add approved sources. A `start` names exactly one of:
 - `urls`: https web pages (the main text is kept with its URL and retrieval
   date), direct PDF, text, audio or video links, and YouTube videos (captions);
 - `notion`: Notion page or database URLs or ids shared with the worker's
-  integration (a database adds each of its pages).
+  integration (a database adds each of its pages);
+- `from_domain` with `books`: copy books another expert already holds into
+  your library (find their book ids with `domain_library` `catalog` on that
+  domain, or give exact titles). Title, author and the pages already read come
+  with them; nothing is downloaded again.
 
 Audio and video are transcribed locally; their sections cite timestamps
 (`00:12:30–00:18:45`) instead of pages. A `start` is a dry run unless you

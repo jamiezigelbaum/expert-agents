@@ -28,10 +28,10 @@
 // cached per page, so only unread pages cost anything again.
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
-  deepLane, emptyParseUsage, parseObject, upsertCatalog, writeParsedBook,
+  deepLane, emptyParseUsage, LANE_CACHE, parseObject, upsertCatalog, writeParsedBook,
   type CatalogEntry, type OcrLanes, type ParseFailure,
 } from '@expert-agents/library';
 import { readTreeCatalog, readTreeUnits, type ImportResult, type PageIndexUnit } from './page-index.ts';
@@ -74,6 +74,8 @@ export interface IngestSourceInput {
   retrievedAt?: string;
   title?: string;
   creator?: string;
+  /** A copy from another domain: that domain's lane results for this original seed this job's cache. */
+  laneCacheFrom?: { domainId: string; objectHex: string };
 }
 
 export interface IngestSourceStatus {
@@ -283,6 +285,7 @@ export class PageIngestQueue {
           status.state = 'parsing';
           await this.save(job);
           const file = input.file!, uri = input.uri!;
+          if (input.laneCacheFrom) await seedLaneCache(join(this.options.stateDir, input.laneCacheFrom.domainId, 'lane-cache'), cacheDir, input.laneCacheFrom.objectHex);
           const usage = emptyParseUsage();
           let lastSaved = 0;
           const parsed = await parseObject(file, {
@@ -384,6 +387,17 @@ export class PageIngestQueue {
     if (!existsSync(path)) return undefined;
     try { return JSON.parse(await readFile(path, 'utf8')) as IngestJob; } catch { return undefined; }
   }
+}
+
+/**
+ * Copy another domain's lane results for one original into this job's cache. Results are keyed by
+ * the original's content, so they are valid for any domain; what this cache already holds is kept.
+ */
+async function seedLaneCache(fromCache: string, toCache: string, hex: string): Promise<void> {
+  if (!/^[0-9a-f]{64}$/.test(hex) || fromCache === toCache) return;
+  const from = join(fromCache, LANE_CACHE, hex.slice(0, 2), hex);
+  if (!existsSync(from)) return;
+  await cp(from, join(toCache, LANE_CACHE, hex.slice(0, 2), hex), { recursive: true, force: false, errorOnExist: false });
 }
 
 function publicJob(job: IngestJob): IngestJob {

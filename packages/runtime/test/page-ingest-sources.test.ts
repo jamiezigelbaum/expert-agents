@@ -63,7 +63,7 @@ beforeAll(async () => {
 
 afterAll(async () => { await rm(dir, { recursive: true, force: true }); });
 
-interface Fixture { page: string; uploads: string[]; transcriptions: string[] }
+interface Fixture { page: string; uploads: string[]; transcriptions: string[]; laneCalls?: number }
 
 function worker(fx: Fixture, options: { tree?: string; writer?: PageIndexWriter; routes?: Record<string, unknown>; notion?: boolean; private?: PageIndexWriter; objectsRoot?: string } = {}) {
   const pdf = scanAndFigurePdf();
@@ -82,6 +82,7 @@ function worker(fx: Fixture, options: { tree?: string; writer?: PageIndexWriter;
       fx.transcriptions.push(String(form.get('model')));
       return Response.json({ text: '', duration: 719.5, segments: SEGMENTS });
     }
+    fx.laneCalls = (fx.laneCalls ?? 0) + 1;
     return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '' } }] });
   }) as unknown as typeof fetch;
   const notionFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -145,7 +146,7 @@ async function ingest(w: ReturnType<typeof worker>, params: Record<string, unkno
   expect(started.body.error).toBeUndefined();
   expect(started.body.status).toBe('queued');
   for (let i = 0; i < 400; i++) {
-    const r = await call(w, 'library_ingest', { action: 'status', job_id: started.body.job.job_id });
+    const r = await call(w, 'library_ingest', { action: 'status', job_id: started.body.job.job_id, ...(params.domain_id ? { domain_id: params.domain_id } : {}) });
     if (['done', 'done_with_failures', 'failed'].includes(r.body.job?.state)) return r.body.job;
     await Bun.sleep(25);
   }
@@ -247,6 +248,53 @@ describe('library_ingest web pages', () => {
     expect(priv.imports.map((i) => i.source)).toEqual(['private-notes']);
     expect(pub.imports).toEqual([]);
     expect(priv.books()).toEqual([expect.objectContaining({ origin: 'url:https://example.org/essays/assemblies' })]);
+  });
+});
+
+describe('library_ingest from_domain', () => {
+  const routes = (name: string) => ({
+    history: { library: { bucket: 'neutral-library', prefix: 'factory/history' }, pageLibrary: { root: join(dir, `${name}-history`), sourceId: 'history' } },
+    civics: { library: { bucket: 'neutral-library', prefix: 'factory/civics' }, pageLibrary: { root: join(dir, `${name}-civics`), sourceId: 'civics' } },
+  });
+
+  test('copies a book into another domain with its title, provenance and the pages already read', async () => {
+    const fx = fixture();
+    const objects = join(dir, 'objects-copy');
+    const w = worker(fx, { routes: routes('copy'), writer: recordingWriter().writer, objectsRoot: objects });
+    const first = await ingest(w, { urls: ['https://example.org/papers/charter.pdf'], title: 'The Charter', creator: 'A. Drafter' });
+    expect(first.sources[0]).toMatchObject({ state: 'parsed', kind: 'pages' });
+    const laneCalls = fx.laneCalls ?? 0;
+    expect(laneCalls).toBeGreaterThan(0);
+
+    const plan = await call(w, 'library_ingest', { domain_id: 'civics', action: 'start', from_domain: 'history', books: ['the charter'] });
+    expect(plan.body).toMatchObject({ status: 'dry_run', sources: [{ from_book: first.sources[0].book, title: 'The Charter', creator: 'A. Drafter' }] });
+
+    const copied = await ingest(w, { domain_id: 'civics', from_domain: 'history', books: [first.sources[0].book] });
+    expect(copied.state).toBe('done');
+    expect(copied.sources[0]).toMatchObject({
+      state: 'parsed', title: 'The Charter', creator: 'A. Drafter', units: first.sources[0].units,
+      object_id: first.sources[0].object_id, source_url: 'https://example.org/papers/charter.pdf',
+    });
+    // Pages history already read are not read again.
+    expect(fx.laneCalls ?? 0).toBe(laneCalls);
+    // civics owns its copy of the original, and renders pages from it.
+    expect(await readdir(join(objects, 'neutral-acquisitions', 'imports', 'civics', 'originals'))).toEqual([expect.stringMatching(/^[0-9a-f]{64}\.pdf$/)]);
+    const view = await call(w, 'domain_library', { domain_id: 'civics', action: 'view_page', slug: `books/${copied.sources[0].book}/p0001` });
+    expect(view.body.error).toBeUndefined();
+    const catalog = await call(w, 'domain_library', { domain_id: 'civics', action: 'catalog' });
+    expect(JSON.stringify(catalog.body)).toContain('The Charter');
+
+    // Copying again replaces the book instead of keeping two.
+    const again = await ingest(w, { domain_id: 'civics', from_domain: 'history', books: ['The Charter'] });
+    expect(again.sources[0].book).toBe(copied.sources[0].book);
+  }, 20_000);
+
+  test('refuses unknown books, its own domain and a missing books list', async () => {
+    const w = worker(fixture(), { routes: routes('copy-refuse'), writer: recordingWriter().writer });
+    expect((await call(w, 'library_ingest', { domain_id: 'civics', action: 'start', from_domain: 'history', books: ['No Such Book'] })).body.error.code).toBe('copy_book_not_found');
+    expect((await call(w, 'library_ingest', { domain_id: 'civics', action: 'start', from_domain: 'civics', books: ['x'] })).body.error.code).toBe('copy_same_domain');
+    expect((await call(w, 'library_ingest', { domain_id: 'civics', action: 'start', from_domain: 'history' })).body.error.code).toBe('invalid_params');
+    expect((await call(w, 'library_ingest', { domain_id: 'civics', action: 'start', from_domain: 'nowhere', books: ['x'] })).status).toBeGreaterThanOrEqual(400);
   });
 });
 
